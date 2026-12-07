@@ -202,6 +202,10 @@ function attachmentHtml(message: TranscriptMessage, folder: string): string {
     return ''
   const items = message.attachments.map((a) => {
     const name = escapeHtml(a.name)
+    if (a.status === 'quarantined') {
+      const reason = a.quarantineReason ? ` (${escapeHtml(a.quarantineReason)})` : ''
+      return `<span class="gone">${name} was quarantined because malware was detected${reason}.</span>`
+    }
     if (a.status !== 'copied' || !a.storedPath)
       return `<span class="gone">${name} was no longer on this Mac when Texts copied the conversation.</span>`
     const href = `${folder}/${encodeURIComponent(basename(a.storedPath))}`

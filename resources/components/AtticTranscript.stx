@@ -27,7 +27,7 @@ function reactions(message) { return (message.reactions || []).map(r => r.reacti
       <MessageBubble :if="row.message.kind !== 'event'" :body="row.message.text" :outgoing="row.message.isFromMe" :joined="row.joined" :background="background(row.message)" :color="row.message.isFromMe ? '#ffffff' : dark() ? '#f5f5f7' : '#1d1d1f'" :metadataColor="dark() ? '#a0a0a5' : '#737377'" :quote="quote(row.message)" :reactions="reactions(row.message)" :edited="!!row.message.editedAt" :unsent="row.message.unsent" :retained="row.message.inApp === false" :testID="`bubble-${row.message.guid}`" @menu="emit('message-menu', row.message)">
         <Pressable :for="a in row.message.attachments" :key="a.guid" @click="emit('attachment', a)">
           <Image :if="a.available && attachmentKind(a.mimeType) === 'image'" :source="a.url" class="h-[180px] w-[250px] rounded-[12px]" :accessibilityLabel="a.name" />
-          <Button :if="!a.available || attachmentKind(a.mimeType) !== 'image'" :title="a.name + (a.available ? '' : ' (not downloaded)')" symbol="doc" variant="ghost" @click="emit('attachment', a)" />
+          <Button :if="!a.available || attachmentKind(a.mimeType) !== 'image'" :title="a.name + (a.status === 'quarantined' || a.quarantined ? ' (quarantined)' : a.available ? '' : ' (not downloaded)')" :symbol="a.status === 'quarantined' || a.quarantined ? 'exclamationmark.shield' : 'doc'" variant="ghost" @click="emit('attachment', a)" />
         </Pressable>
       </MessageBubble>
       <Text :if="row.message.local" class="px-3 text-[10px] text-right" style="color: secondaryLabel" :text="row.message.pending ? 'Sending…' : 'Sent'" testID="send-feedback" />

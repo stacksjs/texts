@@ -384,7 +384,7 @@ onMount(async () => {
       <div :for="m in bubbles()" :key="m.guid" class="flex flex-col" :class="m.isFromMe ? 'items-end' : 'items-start'" :style="m.reactions.length ? 'margin-top: 14px' : ''">
         <div :if="m.kind === 'event'" class="self-center py-1 text-[12px] muted">{{ m.text }}</div>
         <div :if="m.quoted" class="mb-[2px] px-3 py-1 max-w-[70%] text-[13px] truncate rounded-[12px] muted" style="background: var(--chip); border-left: 3px solid var(--separator)">{{ m.quoted }}</div>
-        <div :for="a in m.attachments" class="mb-[2px] bubble" :class="m.isFromMe ? 'out' : 'in'"><span class="i-hugeicons-attachment-01"></span> {{ a.name }}</div>
+        <div :for="a in m.attachments" class="mb-[2px] bubble" :class="m.isFromMe ? 'out' : 'in'"><span :class="a.status === 'quarantined' || a.quarantined ? 'i-hugeicons-alert-02' : 'i-hugeicons-attachment-01'"></span> {{ a.name }}{{ a.status === 'quarantined' || a.quarantined ? ' (Quarantined)' : '' }}</div>
         <div :if="m.kind === 'message' && m.text" class="bubble" :class="m.isFromMe ? 'out' : 'in'" @pointerdown="holdStart($event, m)" @pointermove="holdMove($event)" @pointerup="holdEnd()" @pointercancel="holdEnd()" @contextmenu="$event.preventDefault()">
           <span :if="m.reactions.length" class="reactions"><span :for="r in m.reactions">{{ r.reaction }}</span></span>{{ m.text }}
         </div>

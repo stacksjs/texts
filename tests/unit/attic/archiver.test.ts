@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { inbox } from '@stacksjs/chat'
 import { Archiver, REMOVAL_ATTEMPTS, REMOVAL_RETRY_MS, RULE_QUIET_MS } from '../../../app/Attic/archiver'
+import { renderConversation } from '../../../app/Attic/export'
+import { EICAR_TEST_STRING } from '../../../app/Attic/malware'
 import { ALICE, BOB, FakeChatDb } from '../../../app/Attic/sample-db'
 import { Sources } from '../../../app/Attic/sources'
 import { MessagesControlDeferred, openMessagesUrl, removeFromMessages } from '../../../app/Attic/messages-app'
@@ -546,6 +548,54 @@ describe('archiving WhatsApp', () => {
     await archiver.unarchive(key)
     expect(whatsappCalls.at(-1)).toBe('unarchive Dana Reyes|+15550004444')
     expect(store.conversation(key)!.state).toBe('unarchived')
+  })
+  it('quarantines EICAR attachments before marking them copied and never writes them to Attachments', async () => {
+    const alice = chat.direct(ALICE)
+    chat.add(alice, { text: 'clean photo', attachment: { name: 'sunset.jpg', mime: 'image/jpeg', bytes: 'clean-jpeg-bytes' } })
+    chat.add(alice, { text: 'infected file', attachment: { name: 'invoice.pdf', mime: 'application/pdf', bytes: EICAR_TEST_STRING } })
+
+    const key = `imessage:direct:${ALICE}`
+    const result = await archiver.archive(key)
+    expect(result).toMatchObject({
+      verified: true,
+      messages: 2,
+      attachmentsCopied: 1,
+      attachmentsMissing: 0,
+      attachmentsQuarantined: 1,
+    })
+
+    const cleanAtt = store.attachment('ATT-1')!
+    const infectedAtt = store.attachment('ATT-2')!
+    expect(cleanAtt.status).toBe('copied')
+    expect(infectedAtt.status).toBe('quarantined')
+    expect(infectedAtt.quarantineReason).toBe('Eicar-Test-Signature')
+    expect(infectedAtt.storedPath).toBeTruthy()
+
+    // Infected bytes live ONLY in quarantineDir, never in attachmentsDir.
+    const quarantinedFile = join(archiver.quarantineDir, infectedAtt.storedPath!)
+    expect(existsSync(quarantinedFile)).toBe(true)
+    expect(readFileSync(quarantinedFile, 'utf8')).toBe(EICAR_TEST_STRING)
+    expect(existsSync(join(attachmentsDir, infectedAtt.storedPath!))).toBe(false)
+    expect(existsSync(join(attachmentsDir, infectedAtt.storedPath!.replace(/\.quarantine$/, '')))).toBe(false)
+
+    // Clean attachment is served normally; quarantined attachment is refused with 422.
+    const cleanRes = await archiver.attachmentResponse('ATT-1')
+    expect(cleanRes!.status).toBe(200)
+    expect(await cleanRes!.text()).toBe('clean-jpeg-bytes')
+
+    const infectedRes = await archiver.attachmentResponse('ATT-2')
+    expect(infectedRes!.status).toBe(422)
+    expect(infectedRes!.headers.get('x-attic-quarantined')).toBe('1')
+    expect(infectedRes!.headers.get('x-attic-quarantine-reason')).toBe('Eicar-Test-Signature')
+
+    // Export marks the attachment quarantined instead of missing or copying infected bytes.
+    const transcript = await archiver.transcript(key)
+    const html = renderConversation({ conversation: store.conversation(key)!, messages: transcript.messages, folder: 'files' })
+    expect(html).toContain('was quarantined because malware was detected (Eicar-Test-Signature)')
+
+    // Forgetting the conversation cleans up quarantined files too.
+    archiver.forget(key)
+    expect(existsSync(quarantinedFile)).toBe(false)
   })
 })
 

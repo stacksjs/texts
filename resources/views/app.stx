@@ -1914,10 +1914,10 @@ onMount(async () => {
                 <span>{{ playingAudio() === a.url ? 'Playing…' : 'Voice message' }}</span>
                 <span class="text-[11px] opacity-70">{{ bytes(a.bytes) }}</span>
               </button>
-              <div :if="isFile(a)" class="flex gap-2 items-center bubble" :class="row.m.isFromMe ? 'out' : 'in'">
-                <span class="text-[15px] i-hugeicons-attachment-01"></span>
+              <div :if="isFile(a)" class="flex gap-2 items-center bubble" :class="row.m.isFromMe ? 'out' : 'in'" :title="a.status === 'quarantined' ? (a.quarantineReason ? 'Quarantined: ' + a.quarantineReason : 'Quarantined') : a.name">
+                <span class="text-[15px]" :class="a.status === 'quarantined' ? 'i-hugeicons-alert-02' : 'i-hugeicons-attachment-01'"></span>
                 <span>{{ a.name }}</span>
-                <span class="text-[11px] opacity-70">{{ a.available ? bytes(a.bytes) : 'Not downloaded' }}</span>
+                <span class="text-[11px] opacity-70">{{ a.status === 'quarantined' ? 'Quarantined' : (a.available ? bytes(a.bytes) : 'Not downloaded') }}</span>
               </div>
             </div>
             <div :if="row.m.text && !row.m.unsent && isJumbo(row.m.text)" class="jumbo" :class="row.m.isFromMe ? 'out' : 'in'">

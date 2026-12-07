@@ -2,10 +2,11 @@ import type { inbox } from '@stacksjs/chat'
 import type { BaileysEventMap, WAMessage } from 'baileys'
 import type { LinkState } from '../../../app/Attic/whatsapp-link'
 import { describe, expect, it } from 'bun:test'
-import { mkdtempSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { proto } from 'baileys'
+import { EICAR_TEST_STRING } from '../../../app/Attic/malware'
 import { LinkStore, messageText, WhatsAppLink } from '../../../app/Attic/whatsapp-link'
 
 type Events = Partial<BaileysEventMap>
@@ -55,7 +56,7 @@ function text(id: string, jid: string, body: string, at: number, extra: Partial<
   } as WAMessage
 }
 
-async function linked() {
+async function linked(extra: { downloadMedia?: (message: WAMessage) => Promise<Uint8Array> } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'attic-wa-'))
   const fake = fakeSocket()
   const states: LinkState[] = []
@@ -67,6 +68,7 @@ async function linked() {
     onLinked: value => linkedChanges.push(value),
     socket: (() => fake.socket) as never,
     checkVersion: false,
+    downloadMedia: extra.downloadMedia,
   })
   const events: inbox.InboxEvent[] = []
   link.watch(event => events.push(event))
@@ -181,6 +183,61 @@ describe('whatsapp link', () => {
     const [message] = await link.messages(MAYA)
     expect(message!.text).toBe('the view')
     expect(message!.attachments).toEqual([{ id: 'P1:media', name: 'Photo.jpg', mimeType: 'image/jpeg', bytes: 2048, path: null, url: `whatsapp-media:${encodeURIComponent(MAYA)}/P1` }])
+  })
+
+  it('scans downloaded WhatsApp media before writing to disk and quarantines EICAR', async () => {
+    let downloads = 0
+    const payloads = new Map<string, Uint8Array>([
+      ['INF1', new TextEncoder().encode(EICAR_TEST_STRING)],
+      ['CLN1', new TextEncoder().encode('clean-image-data')],
+    ])
+    const { dir, link, fake } = await linked({
+      downloadMedia: async (message) => {
+        downloads += 1
+        const payload = payloads.get(message.key.id!)
+        if (!payload)
+          throw new Error('missing fixture')
+        return payload
+      },
+    })
+
+    const infectedMsg = {
+      key: { remoteJid: MAYA, id: 'INF1', fromMe: false },
+      messageTimestamp: 1_800_000_000,
+      message: { documentMessage: { fileName: 'payload.txt', mimetype: 'text/plain', fileLength: EICAR_TEST_STRING.length } },
+    } as unknown as WAMessage
+    const cleanMsg = {
+      key: { remoteJid: MAYA, id: 'CLN1', fromMe: false },
+      messageTimestamp: 1_800_000_010,
+      message: { imageMessage: { caption: 'safe', mimetype: 'image/jpeg', fileLength: 16 } },
+    } as unknown as WAMessage
+
+    await fake.push({ 'messages.upsert': { type: 'notify', messages: [infectedMsg, cleanMsg] } })
+    const [first, second] = await link.messages(MAYA)
+
+    const infectedRes = await link.attachment(first!.attachments[0]!)
+    expect(infectedRes.status).toBe(422)
+    expect(infectedRes.headers.get('x-attic-quarantined')).toBe('1')
+    expect(infectedRes.headers.get('x-attic-quarantine-reason')).toBe('Eicar-Test-Signature')
+
+    // Never written to Media/; kept only in Quarantine/.
+    expect(existsSync(join(dir, 'Media'))).toBe(false)
+    const quarantineDir = join(dir, 'Quarantine')
+    expect(existsSync(quarantineDir)).toBe(true)
+    const quarantinedFiles = readdirSync(quarantineDir)
+    expect(quarantinedFiles).toHaveLength(1)
+    expect(readFileSync(join(quarantineDir, quarantinedFiles[0]!), 'utf8')).toBe(EICAR_TEST_STRING)
+
+    // Subsequent fetch stays quarantined without re-downloading.
+    const retryRes = await link.attachment(first!.attachments[0]!)
+    expect(retryRes.status).toBe(422)
+    expect(downloads).toBe(1)
+
+    // Clean media still downloads, writes to Media/, and serves 200.
+    const cleanRes = await link.attachment(second!.attachments[0]!)
+    expect(cleanRes.status).toBe(200)
+    expect(await cleanRes.text()).toBe('clean-image-data')
+    expect(readdirSync(join(dir, 'Media'))).toHaveLength(1)
   })
 
   it('sends, quotes, reacts, marks read and archives through WhatsApp', async () => {

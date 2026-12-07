@@ -252,6 +252,10 @@ async function messageMenu(m) {
 }
 
 async function previewAttachment(a) {
+  if (a.status === 'quarantined' || a.quarantined) {
+    say(a.quarantineReason ? `This attachment was quarantined (${a.quarantineReason}).` : 'This attachment was quarantined because malware was detected.')
+    return
+  }
   if (!a.available) { say('This attachment has not been downloaded.'); return }
   const type = attachmentKind(a.mimeType)
   if (type === 'file') await desktop().exportFile({ url: a.url, name: a.name })

@@ -1,11 +1,13 @@
 /* eslint-disable no-console */
 import type { inbox } from '@stacksjs/chat'
 import type { AuthenticationCreds, Chat, Contact, GroupMetadata, LIDMapping, SignalDataSet, SignalDataTypeMap, SignalKeyStore, WAMessage, WAMessageKey, WASocket } from 'baileys'
+import type { AttachmentScanner } from './malware'
 import { Database } from 'bun:sqlite'
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, rmSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import makeWASocket, { Browsers, BufferJSON, DisconnectReason, downloadMediaMessage, fetchLatestWaWebVersion, getContentType, initAuthCreds, isJidBroadcast, isJidGroup, isJidNewsletter, isLidUser, jidNormalizedUser, makeCacheableSignalKeyStore, normalizeMessageContent, proto } from 'baileys'
+import { createDefaultScanner, quarantineBytes } from './malware'
 
 /**
  * WhatsApp without WhatsApp for Mac: Attic is a linked device of its own.
@@ -51,6 +53,12 @@ export interface WhatsAppLinkOptions {
   socket?: typeof makeWASocket
   /** Ask web.whatsapp.com for its current version before connecting; on unless a test says otherwise. */
   checkVersion?: boolean
+  /** Malware scanner applied right after WhatsApp media downloads, before writing to disk. */
+  scanner?: AttachmentScanner
+  /** Where quarantined WhatsApp media is kept (defaults to `<dir>/Quarantine`). */
+  quarantineDir?: string
+  /** Media downloader override, for tests. */
+  downloadMedia?: (message: WAMessage, socket: WASocket | null) => Promise<Uint8Array>
 }
 
 /** How long a linking session keeps offering fresh codes before it gives up. */
@@ -389,6 +397,9 @@ export class WhatsAppLink implements inbox.InboxDriver {
 
   private readonly dir: string
   private readonly mediaDir: string
+  private readonly quarantineDir: string
+  private readonly scanner: AttachmentScanner
+  private readonly downloadMedia: (message: WAMessage, socket: WASocket | null) => Promise<Uint8Array>
   private store: LinkStore
   private socket: WASocket | null = null
   private creds: AuthenticationCreds | null = null
@@ -403,6 +414,12 @@ export class WhatsAppLink implements inbox.InboxDriver {
   constructor(private readonly options: WhatsAppLinkOptions) {
     this.dir = options.dir
     this.mediaDir = join(options.dir, 'Media')
+    this.quarantineDir = options.quarantineDir ?? join(options.dir, 'Quarantine')
+    this.scanner = options.scanner ?? createDefaultScanner()
+    this.downloadMedia = options.downloadMedia ?? (async (message, socket) => {
+      const buf = await downloadMediaMessage(message, 'buffer', {}, socket ? { logger: SILENT_LOGGER, reuploadRequest: socket.updateMediaMessage } : undefined)
+      return new Uint8Array(buf)
+    })
     mkdirSync(this.dir, { recursive: true, mode: 0o700 })
     this.store = new LinkStore(join(this.dir, 'link.sqlite'))
   }
@@ -709,6 +726,7 @@ export class WhatsAppLink implements inbox.InboxDriver {
     for (const file of ['link.sqlite', 'link.sqlite-wal', 'link.sqlite-shm'])
       rmSync(join(this.dir, file), { force: true })
     rmSync(this.mediaDir, { recursive: true, force: true })
+    rmSync(this.quarantineDir, { recursive: true, force: true })
     this.store = new LinkStore(join(this.dir, 'link.sqlite'))
     this.creds = null
   }
@@ -961,14 +979,26 @@ export class WhatsAppLink implements inbox.InboxDriver {
     return createHash('sha256').update(`${jid}/${id}`).digest('hex').slice(0, 32)
   }
 
-  /** Media is fetched from WhatsApp's servers and decrypted the first time it is wanted, then kept. */
+  /** Media is fetched from WhatsApp's servers, scanned, and only written to Media when clean. */
   async attachment(attachment: inbox.InboxAttachment): Promise<Response> {
     const match = attachment.url?.match(/^whatsapp-media:([^/]+)\/(.+)$/)
     if (!match)
       return new Response('Not found', { status: 404 })
     const jid = decodeURIComponent(match[1]!)
     const id = decodeURIComponent(match[2]!)
-    const file = join(this.mediaDir, this.mediaName(jid, id))
+    const mediaName = this.mediaName(jid, id)
+    const quarantinedFile = join(this.quarantineDir, `${mediaName}.quarantine`)
+    if (existsSync(quarantinedFile)) {
+      return new Response('Attachment quarantined', {
+        status: 422,
+        headers: {
+          'x-attic-quarantined': '1',
+          'x-attic-quarantine-reason': 'malware',
+          'x-attic-quarantine-path': `${mediaName}.quarantine`,
+        },
+      })
+    }
+    const file = join(this.mediaDir, mediaName)
     const headers = { 'content-type': attachment.mimeType ?? 'application/octet-stream' }
     if (existsSync(file))
       return new Response(Bun.file(file), { headers })
@@ -977,7 +1007,19 @@ export class WhatsAppLink implements inbox.InboxDriver {
       return new Response('Not found', { status: 404 })
     try {
       const socket = this.socket
-      const bytes = await downloadMediaMessage(this.parse(row), 'buffer', {}, socket ? { logger: SILENT_LOGGER, reuploadRequest: socket.updateMediaMessage } : undefined)
+      const bytes = await this.downloadMedia(this.parse(row), socket)
+      const verdict = await this.scanner(bytes, attachment.name)
+      if (!verdict.clean) {
+        const quarantinedPath = await quarantineBytes(this.quarantineDir, mediaName, bytes)
+        return new Response('Attachment quarantined', {
+          status: 422,
+          headers: {
+            'x-attic-quarantined': '1',
+            'x-attic-quarantine-reason': verdict.signature ?? 'malware',
+            'x-attic-quarantine-path': quarantinedPath,
+          },
+        })
+      }
       mkdirSync(this.mediaDir, { recursive: true, mode: 0o700 })
       await Bun.write(file, bytes)
       return new Response(new Uint8Array(bytes), { headers })

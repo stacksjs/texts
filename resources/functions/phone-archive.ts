@@ -41,7 +41,7 @@ export interface PhoneMessage {
   reactionRemoved: boolean
   replyToGuid: string | null
   unsent: boolean
-  attachments: Array<{ guid: string, name: string, mimeType: string | null, bytes: number, available: boolean }>
+  attachments: Array<{ guid: string, name: string, mimeType: string | null, bytes: number, status?: 'copied' | 'missing' | 'quarantined', quarantined?: boolean, quarantineReason?: string | null, available: boolean }>
   rowid: number
 }
 

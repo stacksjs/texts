@@ -86,7 +86,10 @@ export interface StoredConversation {
   attachmentCount: number
   attachmentBytes: number
   missingAttachments: number
+  quarantinedAttachments: number
 }
+
+export type AttachmentStatus = 'copied' | 'missing' | 'quarantined'
 
 export interface StoredAttachment {
   guid: string
@@ -95,9 +98,11 @@ export interface StoredAttachment {
   mimeType: string | null
   bytes: number
   isSticker: boolean
-  /** Relative to the attachments directory; null when there was nothing to copy. */
+  /** Relative to the attachments (or quarantine) directory; null when there was nothing to copy. */
   storedPath: string | null
-  status: 'copied' | 'missing'
+  status: AttachmentStatus
+  /** Signature or reason recorded when status is 'quarantined'. */
+  quarantineReason?: string | null
 }
 
 export interface StoredMessage {
@@ -181,7 +186,8 @@ const SCHEMA = `
     bytes INTEGER NOT NULL DEFAULT 0,
     is_sticker INTEGER NOT NULL DEFAULT 0,
     stored_path TEXT,
-    status TEXT NOT NULL
+    status TEXT NOT NULL,
+    quarantine_reason TEXT
   );
   CREATE INDEX IF NOT EXISTS attachments_by_message ON attachments (message_guid);
   CREATE INDEX IF NOT EXISTS attachments_by_conversation ON attachments (conversation_key);
@@ -234,6 +240,7 @@ const ADDED_COLUMNS: Array<[table: string, column: string, ddl: string]> = [
   ['messages', 'reaction', 'ALTER TABLE messages ADD COLUMN reaction TEXT'],
   ['messages', 'reaction_removed', 'ALTER TABLE messages ADD COLUMN reaction_removed INTEGER NOT NULL DEFAULT 0'],
   ['messages', 'cursor', 'ALTER TABLE messages ADD COLUMN cursor TEXT'],
+  ['attachments', 'quarantine_reason', 'ALTER TABLE attachments ADD COLUMN quarantine_reason TEXT'],
 ]
 
 const PROVIDERS: readonly Provider[] = ['imessage', 'whatsapp', 'slack', 'discord']
@@ -277,6 +284,7 @@ interface ConversationRow {
   attachment_count: number
   attachment_bytes: number
   missing_attachments: number
+  quarantined_attachments: number
 }
 
 interface MessageDbRow {
@@ -310,6 +318,7 @@ interface AttachmentDbRow {
   is_sticker: number
   stored_path: string | null
   status: string
+  quarantine_reason?: string | null
 }
 
 const CONVERSATION_SELECT = `
@@ -317,7 +326,8 @@ const CONVERSATION_SELECT = `
     (SELECT COUNT(*) FROM messages m WHERE m.conversation_key = c.key AND m.kind = 'message') AS message_count,
     (SELECT COUNT(*) FROM attachments a WHERE a.conversation_key = c.key AND a.status = 'copied') AS attachment_count,
     (SELECT COALESCE(SUM(a.bytes), 0) FROM attachments a WHERE a.conversation_key = c.key AND a.status = 'copied') AS attachment_bytes,
-    (SELECT COUNT(*) FROM attachments a WHERE a.conversation_key = c.key AND a.status = 'missing') AS missing_attachments
+    (SELECT COUNT(*) FROM attachments a WHERE a.conversation_key = c.key AND a.status = 'missing') AS missing_attachments,
+    (SELECT COUNT(*) FROM attachments a WHERE a.conversation_key = c.key AND a.status = 'quarantined') AS quarantined_attachments
   FROM conversations c
 `
 
@@ -356,6 +366,7 @@ function toConversation(row: ConversationRow): StoredConversation {
     attachmentCount: row.attachment_count,
     attachmentBytes: row.attachment_bytes,
     missingAttachments: row.missing_attachments,
+    quarantinedAttachments: row.quarantined_attachments ?? 0,
   }
 }
 
@@ -368,7 +379,8 @@ function toAttachment(row: AttachmentDbRow): StoredAttachment {
     bytes: row.bytes,
     isSticker: row.is_sticker === 1,
     storedPath: row.stored_path,
-    status: row.status === 'copied' ? 'copied' : 'missing',
+    status: row.status === 'copied' ? 'copied' : row.status === 'quarantined' ? 'quarantined' : 'missing',
+    quarantineReason: row.quarantine_reason ?? null,
   }
 }
 
@@ -508,13 +520,14 @@ export class ArchiveStore {
 
   upsertAttachment(conversationKey: string, a: StoredAttachment): void {
     this.db.query(`
-      INSERT INTO attachments (guid, message_guid, conversation_key, name, mime_type, bytes, is_sticker, stored_path, status)
-      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+      INSERT INTO attachments (guid, message_guid, conversation_key, name, mime_type, bytes, is_sticker, stored_path, status, quarantine_reason)
+      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
       ON CONFLICT (guid) DO UPDATE SET
-        stored_path = COALESCE(excluded.stored_path, attachments.stored_path),
-        status = CASE WHEN attachments.status = 'copied' THEN 'copied' ELSE excluded.status END,
+        stored_path = CASE WHEN excluded.status = 'quarantined' THEN excluded.stored_path ELSE COALESCE(excluded.stored_path, attachments.stored_path) END,
+        status = CASE WHEN attachments.status = 'quarantined' OR excluded.status = 'quarantined' THEN 'quarantined' WHEN attachments.status = 'copied' THEN 'copied' ELSE excluded.status END,
+        quarantine_reason = COALESCE(excluded.quarantine_reason, attachments.quarantine_reason),
         bytes = MAX(excluded.bytes, attachments.bytes)
-    `).run(a.guid, a.messageGuid, conversationKey, a.name, a.mimeType, a.bytes, a.isSticker ? 1 : 0, a.storedPath, a.status)
+    `).run(a.guid, a.messageGuid, conversationKey, a.name, a.mimeType, a.bytes, a.isSticker ? 1 : 0, a.storedPath, a.status, a.quarantineReason ?? null)
   }
 
   attachment(guid: string): StoredAttachment | null {

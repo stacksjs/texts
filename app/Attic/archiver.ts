@@ -1,10 +1,12 @@
 import { inbox } from '@stacksjs/chat'
+import type { AttachmentScanner } from './malware'
 import type { LiveEntry, Sources } from './sources'
 import type { ArchiveRule, ArchiveStore, Provider, StoredAttachment, StoredConversation, StoredMessage } from './store'
 import { createHash } from 'node:crypto'
-import { constants, copyFileSync, existsSync, mkdirSync, rmSync, statSync } from 'node:fs'
+import { constants, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { foldFallbackReactions } from '../../resources/functions/fallback-reactions'
+import { createDefaultScanner, quarantineBytes } from './malware'
 import { conversationKey, splitKey } from './store'
 import { MessagesControlDeferred, withBackgroundMessages } from './messages-app'
 
@@ -27,6 +29,7 @@ export interface ArchiveResult {
   messages: number
   attachmentsCopied: number
   attachmentsMissing: number
+  attachmentsQuarantined: number
   /** Every message the app still shows is in the copy. */
   verified: boolean
 }
@@ -175,6 +178,10 @@ export interface ArchiverOptions {
   store: ArchiveStore
   sources: Sources
   attachmentsDir: string
+  /** Where quarantined attachments are stored (defaults to a sibling Quarantine folder). */
+  quarantineDir?: string
+  /** Malware scanner applied before keeping any attachment (defaults to Guardian zavd + EICAR). */
+  scanner?: AttachmentScanner
 }
 
 export class Archiver {
@@ -184,6 +191,8 @@ export class Archiver {
   readonly store: ArchiveStore
   readonly sources: Sources
   readonly attachmentsDir: string
+  readonly quarantineDir: string
+  private readonly scanner: AttachmentScanner
   /** Attachments of conversations shown but not saved, for serving them. */
   private recentAttachments = new Map<string, { provider: Provider, attachment: inbox.InboxAttachment }>()
 
@@ -191,6 +200,8 @@ export class Archiver {
     this.store = options.store
     this.sources = options.sources
     this.attachmentsDir = options.attachmentsDir
+    this.quarantineDir = options.quarantineDir ?? join(dirname(options.attachmentsDir), 'Quarantine')
+    this.scanner = options.scanner ?? createDefaultScanner()
   }
 
   private driverFor(key: string) {
@@ -209,21 +220,56 @@ export class Archiver {
   private async copyAttachment(key: string, provider: Provider, messageGuid: string, attachment: inbox.InboxAttachment): Promise<StoredAttachment> {
     const base = { guid: attachment.id, messageGuid, name: attachment.name, mimeType: attachment.mimeType, bytes: attachment.bytes, isSticker: false }
     const existing = this.store.attachment(attachment.id)
+    if (existing?.status === 'quarantined')
+      return existing
     if (existing?.status === 'copied' && existing.storedPath && existsSync(join(this.attachmentsDir, existing.storedPath)))
       return existing
 
     const relative = join(shortHash(key), attachment.id.replace(/[^\w-]/g, '_'), safeName(attachment.name))
     const target = join(this.attachmentsDir, relative)
     try {
-      mkdirSync(dirname(target), { recursive: true })
       if (attachment.path && existsSync(attachment.path)) {
+        const bytes = new Uint8Array(readFileSync(attachment.path))
+        const verdict = await this.scanner(bytes, attachment.name)
+        if (!verdict.clean) {
+          const quarantinedPath = await quarantineBytes(this.quarantineDir, relative, bytes)
+          return {
+            ...base,
+            bytes: base.bytes || bytes.byteLength,
+            storedPath: quarantinedPath,
+            status: 'quarantined',
+            quarantineReason: verdict.signature ?? 'malware',
+          }
+        }
+        mkdirSync(dirname(target), { recursive: true })
         copyFileSync(attachment.path, target, constants.COPYFILE_FICLONE)
       }
       else if (attachment.url) {
         const response = await this.sources.driver(provider)!.attachment(attachment)
+        if (response.status === 422 && response.headers.get('x-attic-quarantined')) {
+          return {
+            ...base,
+            storedPath: response.headers.get('x-attic-quarantine-path'),
+            status: 'quarantined',
+            quarantineReason: response.headers.get('x-attic-quarantine-reason') ?? 'malware',
+          }
+        }
         if (!response.ok)
           return { ...base, storedPath: null, status: 'missing' }
-        await Bun.write(target, response)
+        const bytes = new Uint8Array(await response.arrayBuffer())
+        const verdict = await this.scanner(bytes, attachment.name)
+        if (!verdict.clean) {
+          const quarantinedPath = await quarantineBytes(this.quarantineDir, relative, bytes)
+          return {
+            ...base,
+            bytes: base.bytes || bytes.byteLength,
+            storedPath: quarantinedPath,
+            status: 'quarantined',
+            quarantineReason: verdict.signature ?? 'malware',
+          }
+        }
+        mkdirSync(dirname(target), { recursive: true })
+        await Bun.write(target, bytes)
       }
       else {
         return { ...base, storedPath: null, status: 'missing' }
@@ -306,7 +352,14 @@ export class Archiver {
       this.store.archive(key)
 
     const after = this.store.conversation(key)!
-    return { key, messages: after.messageCount, attachmentsCopied: after.attachmentCount, attachmentsMissing: after.missingAttachments, verified }
+    return {
+      key,
+      messages: after.messageCount,
+      attachmentsCopied: after.attachmentCount,
+      attachmentsMissing: after.missingAttachments,
+      attachmentsQuarantined: after.quarantinedAttachments,
+      verified,
+    }
   }
 
   /** Whether a rule-driven removal should be tried now: first for this message, or a retry that is due. */
@@ -369,10 +422,13 @@ export class Archiver {
   /** Forget Attic's copy, attachments included. The real app is not touched. */
   forget(key: string): void {
     for (const attachment of this.store.forget(key)) {
-      if (attachment.storedPath)
-        rmSync(dirname(join(this.attachmentsDir, attachment.storedPath)), { recursive: true, force: true })
+      if (!attachment.storedPath)
+        continue
+      const root = attachment.status === 'quarantined' ? this.quarantineDir : this.attachmentsDir
+      rmSync(dirname(join(root, attachment.storedPath)), { recursive: true, force: true })
     }
     rmSync(join(this.attachmentsDir, shortHash(key)), { recursive: true, force: true })
+    rmSync(join(this.quarantineDir, shortHash(key)), { recursive: true, force: true })
   }
 
   /**
@@ -541,9 +597,18 @@ export class Archiver {
     return { key, messages: page, hasEarlier: earlier.length > page.length }
   }
 
-  /** An attachment's bytes: Attic's copy first, then the app's. */
+  /** An attachment's bytes: Attic's copy first, then the app's. Never serves quarantined files. */
   async attachmentResponse(guid: string): Promise<Response | null> {
     const stored = this.store.attachment(guid)
+    if (stored?.status === 'quarantined') {
+      return new Response('Attachment quarantined', {
+        status: 422,
+        headers: {
+          'x-attic-quarantined': '1',
+          'x-attic-quarantine-reason': stored.quarantineReason ?? 'malware',
+        },
+      })
+    }
     if (stored?.status === 'copied' && stored.storedPath) {
       const path = join(this.attachmentsDir, stored.storedPath)
       if (existsSync(path))
