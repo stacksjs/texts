@@ -86,19 +86,19 @@
   "dependencies": {
     "@stacksjs/actions": "^0.75.628",
     "@stacksjs/chat": "^0.75.628",
-    "@stacksjs/components": "^0.2.925",
-    "@stacksjs/desktop": "^0.2.925",
+    "@stacksjs/components": "^0.2.1089",
+    "@stacksjs/desktop": "^0.2.1089",
     "@stacksjs/desktop-build": "0.75.628",
     "@stacksjs/env": "^0.75.628",
     "@stacksjs/path": "^0.75.628",
-    "@stacksjs/stx": "^0.2.925",
-    "@stacksjs/ts-css": "^0.3.27",
+    "@stacksjs/stx": "^0.2.1089",
+    "@stacksjs/ts-css": "^0.3.35",
     "baileys": "^7.0.0-rc14",
-    "craft-native": "0.0.529",
+    "craft-native": "0.0.613",
     "pickier": "^0.1.65",
     "stacks": "^0.75.628",
     "ts-images": "^0.2.25",
-    "ts-qr-codes": "^0.1.8"
+    "ts-qr-codes": "^0.1.10"
   },
   "workspaces": [
     "storage/framework",
@@ -114,6 +114,6 @@
     "commit-msg": "bun x gitlint --edit \"$1\""
   },
   "devDependencies": {
-    "better-dx": "^0.2.36"
+    "better-dx": "^0.2.47"
   }
 }
